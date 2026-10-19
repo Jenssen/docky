@@ -54,7 +54,6 @@ struct TileView: View {
     @ObservedObject private var tilePress = TilePressService.shared
     @ObservedObject private var dockBadges = DockBadgeService.shared
     @ObservedObject private var appLaunches = AppLaunchService.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let finderBundleIdentifier = "com.apple.finder"
     private static let folderPopoverRetapGuardInterval: TimeInterval = 0.25
@@ -551,11 +550,6 @@ struct TileView: View {
             .padding(appliedTileIconPadding)
             .scaleEffect(isHovering ? preferences.effectiveTileHoverScale : 1)
             .shadow(color: iconShadowColor, radius: iconShadowRadius)
-            .modifier(LaunchBounce(
-                isActive: isLaunching,
-                height: reduceMotion ? 0 : launchBounceHeight,
-                direction: launchBounceDirection
-            ))
             .opacity(tileBodyOpacity * (isHovering ? preferences.effectiveTileHoverOpacity : 1))
             .brightness(pressDarkenAmount)
             .animation(.easeInOut(duration: 0.12), value: pressDarkenSignal)
@@ -565,6 +559,7 @@ struct TileView: View {
             .background(activeBackground)
             .overlay(alignment: runningIndicatorAlignment) {
                 runningIndicator
+                    .modifier(LaunchPulse(isActive: isLaunching))
                     .padding(runningIndicatorEdge, runningIndicatorInset)
                     .offset(x: runningIndicatorOffsetVector.width, y: runningIndicatorOffsetVector.height)
             }
@@ -812,30 +807,11 @@ struct TileView: View {
         return appLaunches.isLaunching(bundleIdentifier: app.bundleIdentifier)
     }
 
-    /// The bounce must stay inside the window, which has room above the
-    /// resting tiles only for magnification. A hovered, magnified tile
-    /// uses that room itself.
-    private var launchBounceHeight: CGFloat {
-        guard dockSettings.magnification else { return 0 }
-        let room = max(0, dockSettings.largeSize - effectiveTileSize)
-        return min(effectiveTileSize * 0.4, room)
-    }
-
-    private var launchBounceDirection: CGVector {
-        switch position {
-        case .bottom: CGVector(dx: 0, dy: -1)
-        case .top: CGVector(dx: 0, dy: 1)
-        case .left: CGVector(dx: 1, dy: 0)
-        case .right: CGVector(dx: -1, dy: 0)
-        }
-    }
-
     private var showsRunningIndicator: Bool {
         switch tile.content {
         case .app(let app):
-            // The indicator appears with the first window, as in the macOS Dock.
             workspace.isRunning(bundleIdentifier: app.bundleIdentifier)
-                && !appLaunches.isLaunching(bundleIdentifier: app.bundleIdentifier)
+                || appLaunches.isLaunching(bundleIdentifier: app.bundleIdentifier)
         case .minimizedWindow:
             false
         case .appFolder(let folder):
