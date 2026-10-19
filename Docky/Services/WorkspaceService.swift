@@ -544,11 +544,19 @@ final class WorkspaceService: ObservableObject {
     private func openApplication(at appURL: URL) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
+        let bundleIdentifier = Bundle(url: appURL)?.bundleIdentifier
+        if let bundleIdentifier {
+            AppLaunchService.shared.begin(bundleIdentifier: bundleIdentifier)
+        }
         NSWorkspace.shared.openApplication(
             at: appURL,
-            configuration: configuration,
-            completionHandler: nil
-        )
+            configuration: configuration
+        ) { _, error in
+            guard error != nil, let bundleIdentifier else { return }
+            Task { @MainActor in
+                AppLaunchService.shared.end(bundleIdentifier: bundleIdentifier)
+            }
+        }
     }
 
     func revealApplicationInFinder(bundleIdentifier: String) {
