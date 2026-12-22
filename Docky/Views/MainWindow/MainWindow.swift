@@ -33,6 +33,10 @@ final class MainWindowContainerView: NSView {
 
     private func setup() {
         contentView.translatesAutoresizingMaskIntoConstraints = false
+        // The window frame is set explicitly by `MainWindow`. Without this,
+        // a chrome grown by magnification raises the hosting view's minimum
+        // size and Auto Layout stretches the window to fit it.
+        contentView.sizingOptions = []
         addSubview(contentView)
 
         topConstraint = contentView.topAnchor.constraint(equalTo: topAnchor)
@@ -278,12 +282,33 @@ final class MainWindow: NSPanel {
             || (isMaximizedActiveOnTargetScreen && preferences.maximizedWindowBehavior == .hideDocky)
     }
 
+    /// Window room added past the dock's resting frame along its axis, in
+    /// top-left terms (leading is the top edge on a vertical dock and the
+    /// left edge on a horizontal one).
+    private var restFrameInsets: (leading: CGFloat, trailing: CGFloat, isVertical: Bool) = (0, 0, false)
+
+    /// The window frame without the along-axis magnification room, i.e.
+    /// where the dock itself sits.
+    private var restFrame: CGRect {
+        var f = frame
+        let insets = restFrameInsets
+        if insets.isVertical {
+            f.origin.y += insets.trailing
+            f.size.height = max(0, f.height - insets.leading - insets.trailing)
+        } else {
+            f.origin.x += insets.leading
+            f.size.width = max(0, f.width - insets.leading - insets.trailing)
+        }
+        return f
+    }
+
     /// The frame Docky claims for content reservation, or nil when Docky is
     /// hidden / off-screen / not currently rendering. Used by services that
     /// keep other apps' windows out of Docky's way. Only the chrome's depth
     /// counts, so the magnification headroom does not push windows away.
     var currentReservationFrame: CGRect? {
         guard visibilityState == .visible else { return nil }
+        let frame = restFrame
         guard let chrome = chromeScreenFrame() else { return frame }
         // A window edge must not land on the chrome's border.
         let gap: CGFloat = 4
@@ -313,7 +338,7 @@ final class MainWindow: NSPanel {
         guard chromeSize.width > 0, chromeSize.height > 0 else { return nil }
         let position = DockyPreferences.shared.windowPosition
             .resolved(systemOrientation: DockSettingsService.shared.orientation)
-        let f = frame
+        let f = restFrame
         let width = min(chromeSize.width, f.width)
         let height = min(chromeSize.height, f.height)
         switch position {
@@ -366,13 +391,16 @@ final class MainWindow: NSPanel {
         observeWindowPlacementInputs()
         observeVisibilityInputs()
         updatePointerScreenMonitoring()
-        updateRevealMonitoring()
         let initialOverlap = computeContentOverlapStateOnTargetScreen()
         isFullscreenActiveOnTargetScreen = initialOverlap.isFullscreen
         isMaximizedActiveOnTargetScreen = initialOverlap.isMaximized
         if isContentOverlapActive {
             visibilityState = shouldRemainVisible ? .visible : .hidden
         }
+        // After the overlap state is known: launching hidden behind a
+        // maximized or fullscreen window needs the reveal monitor even
+        // with autohide off.
+        updateRevealMonitoring()
     }
 
     deinit {
@@ -597,8 +625,17 @@ final class MainWindow: NSPanel {
     }
 
     /// A hidden panel sits off-screen, where its tracking area can't fire, so
-    /// the reveal runs off monitored pointer movement instead.
+    /// the reveal runs off monitored pointer movement instead. When autohide
+    /// is inactive the panel is always visible and `syncPointerPresence`
+    /// early-returns, so a global `.mouseMoved` monitor would wake Docky on
+    /// every system-wide pointer move for nothing — only keep it installed
+    /// while autohide can actually hide us. Re-synced from
+    /// `applyEffectiveVisibility` whenever that condition changes.
     private func updateRevealMonitoring() {
+        let shouldMonitor = effectivelyAutohides
+        let isMonitoring = globalDragRevealMonitor != nil || localDragRevealMonitor != nil
+        guard shouldMonitor != isMonitoring else { return }
+
         if let globalDragRevealMonitor {
             NSEvent.removeMonitor(globalDragRevealMonitor)
             self.globalDragRevealMonitor = nil
@@ -607,6 +644,8 @@ final class MainWindow: NSPanel {
             NSEvent.removeMonitor(localDragRevealMonitor)
             self.localDragRevealMonitor = nil
         }
+
+        guard shouldMonitor else { return }
 
         let revealEvents: NSEvent.EventTypeMask = [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
@@ -698,6 +737,9 @@ final class MainWindow: NSPanel {
 
     private func applyEffectiveVisibility(animated: Bool) {
         hideWorkItem?.cancel()
+        // `effectivelyAutohides` may have just flipped (autohide pref,
+        // fullscreen, or maximized state) — keep the reveal monitor in sync.
+        updateRevealMonitoring()
 
         if effectivelyAutohides {
             let nextState: VisibilityState = shouldRemainVisible ? .visible : .hidden
@@ -909,8 +951,40 @@ final class MainWindow: NSPanel {
             visibilityState: visibilityState
         )
 
-        let frame = CGRect(origin: origin, size: size)
-        revealTriggerZone = makeRevealTriggerZone(in: layoutBounds, frame: frame, position: position)
+        let restFrame = CGRect(origin: origin, size: size)
+        revealTriggerZone = makeRevealTriggerZone(in: layoutBounds, frame: restFrame, position: position)
+
+        // The window can stop short of the screen edge along the dock's
+        // axis: a vertical window is only as long as the dock, and a
+        // horizontal one gives up `reservedStatusBarLength` once the dock
+        // overflows. Magnified icons near the ends would then be cut off by
+        // the window. Stretch the window to the whole edge and let the view
+        // pad itself back to the resting spot.
+        let extendsAlongAxis = magnificationHeadroom > 0 && !fullAxis
+        let frame: CGRect
+        if !extendsAlongAxis {
+            frame = restFrame
+        } else if position.isVertical {
+            frame = CGRect(x: restFrame.minX, y: layoutBounds.minY, width: restFrame.width, height: layoutBounds.height)
+        } else {
+            frame = CGRect(x: layoutBounds.minX, y: restFrame.minY, width: layoutBounds.width, height: restFrame.height)
+        }
+        // Top-left origin, like the SwiftUI view that applies them.
+        restFrameInsets = position.isVertical
+            ? (
+                leading: max(0, frame.maxY - restFrame.maxY),
+                trailing: max(0, restFrame.minY - frame.minY),
+                isVertical: true
+            )
+            : (
+                leading: max(0, restFrame.minX - frame.minX),
+                trailing: max(0, frame.maxX - restFrame.maxX),
+                isVertical: false
+            )
+        DockLayoutService.shared.setAlongAxisInsets(
+            leading: restFrameInsets.leading,
+            trailing: restFrameInsets.trailing
+        )
         applyFrame(frame, animated: animated, duration: duration)
     }
 
